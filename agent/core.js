@@ -1002,7 +1002,7 @@ export function startAgent(opts) {
         return;
       }
 
-      // WebRTC ICE 配置（relay 现签 TURN 临时凭证）
+      // WebRTC ICE 配置（仅 STUN；WebRTC TURN relay 已全局禁用）
       if (msg.type === 'webrtc:config') {
         const cb = pendingWebrtcConfig.get(msg.reqId);
         if (cb) { pendingWebrtcConfig.delete(msg.reqId); cb(msg); }
@@ -1547,8 +1547,9 @@ export function startAgent(opts) {
   const activeRtcPeers = new Map(); // clientId -> { pc, dc, wsStreams }
 
   // ── ICE 配置 ──────────────────────────────────────────────────────
-  // TURN 凭证由 relay 现签（relay 持有 TURN_SECRET，agent 不该有）。缓存到
-  // 剩余 10 分钟时刷新；relay 不可达则退化为仅 STUN，P2P 可能失败但不会崩。
+  // WebRTC TURN relay 已全局禁用：relay 只下发 STUN，且这里再过滤一遍任何
+  // turn:/turns: 条目，确保 agent 永远不会收集/选择 TURN relay 候选。
+  // 缓存到剩余 10 分钟时刷新；relay 不可达则退化为仅 STUN。
   const STUN_ONLY = [
     { urls: 'stun:39.106.35.187:3478' },
     { urls: 'stun:111.206.174.2:3478' },
@@ -1580,9 +1581,18 @@ export function startAgent(opts) {
     const now = Date.now();
     if (iceCache.servers && iceCache.expiresAt - now > 600_000) return iceCache.servers;
     const cfg = await requestWebrtcConfig(ws);
-    if (cfg && Array.isArray(cfg.iceServers) && cfg.iceServers.length) {
+    const rawServers = cfg && Array.isArray(cfg.iceServers) ? cfg.iceServers : [];
+    const directServers = [];
+    for (const s of rawServers) {
+      if (!s) continue;
+      const urls = Array.isArray(s.urls) ? s.urls : [s.urls];
+      const stunUrls = urls.filter((u) => typeof u === 'string' && /^stuns?:/i.test(u));
+      if (!stunUrls.length) continue;
+      directServers.push({ ...s, urls: Array.isArray(s.urls) ? stunUrls : stunUrls[0] });
+    }
+    if (directServers.length) {
       const ttlMs = (Number(cfg.ttl) || 3600) * 1000;
-      iceCache = { servers: cfg.iceServers, expiresAt: now + ttlMs };
+      iceCache = { servers: directServers, expiresAt: now + ttlMs };
       return iceCache.servers;
     }
     return STUN_ONLY;
@@ -1781,8 +1791,7 @@ export function startAgent(opts) {
         await pc.setLocalDescription(answer);
 
         // 等待 ICE 候选收集（嵌入至 localDescription 中返回，单次 RTT 快速握手）
-        // 2500ms：TURN-only 路径经常超过原来的 1200ms，窗口太短会拿到没有
-        // relay candidate 的 answer，握手必然失败。
+        // 2500ms 上限：给 STUN srflx 留出收集时间；不会再等待 TURN relay。
         await new Promise((resolve) => {
           if (pc.iceGatheringState === 'complete') return resolve();
           const timer = setTimeout(resolve, 2500);
