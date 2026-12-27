@@ -55,7 +55,7 @@ export function collectCandidateIpv4s() {
 
         // 1. Identify virtual tun/tap interfaces
         const isTunTap = /^(tun|tap|utun)/i.test(name);
-        const isEasyTier = ip.startsWith('10.144.') || /easytier/i.test(name);
+        const isEasyTier = ip.startsWith('10.88.') || ip.startsWith('10.144.') || /easytier/i.test(name);
         const isTailscale = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip) || /tailscale/i.test(name);
 
         // If it's a tun/tap interface but NOT a recognized mesh VPN, it is a local proxy
@@ -400,7 +400,7 @@ function parseUpstream(raw) {
 
 function upstreamAllowed(host) {
   if (host === '::1' || /^127\./.test(host)) return true;
-  if (/^10\.144\.144\./.test(host)) return true; // EasyTier wolo-mesh 网段
+  if (/^10\.88\.88\./.test(host) || /^10\.144\.144\./.test(host)) return true; // EasyTier mesh 网段
   const extra = (process.env.AGENT_UPSTREAM_ALLOW || '').split(',').map((s) => s.trim()).filter(Boolean);
   return extra.includes(host);
 }
@@ -1065,7 +1065,7 @@ export function startAgent(opts) {
             if (stream.dshWs.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
               log.warn?.(`[agent] ws stream ${msg.streamId} slow local consumer, closing`);
               stream.dshWs.close(1013, 'Slow consumer');
-              send(ws, { type: 'ws:close', streamId, code: 1013, reason: 'Slow consumer' });
+              send(ws, { type: 'ws:close', streamId: msg.streamId, code: 1013, reason: 'Slow consumer' });
               streams.delete(msg.streamId);
               return;
             }
@@ -1078,7 +1078,7 @@ export function startAgent(opts) {
             if (stream.pending.length >= MAX_PENDING_FRAMES) {
               log.warn?.(`[agent] ws stream ${msg.streamId} pending buffer overflow, closing`);
               stream.dshWs.terminate();
-              send(ws, { type: 'ws:close', streamId, code: 1013, reason: 'Pending overflow' });
+              send(ws, { type: 'ws:close', streamId: msg.streamId, code: 1013, reason: 'Pending overflow' });
               streams.delete(msg.streamId);
               return;
             }
@@ -1140,11 +1140,12 @@ export function startAgent(opts) {
   // "本地打开"，改为把文本/代码类产物以对应 MIME 直出给浏览器渲染。
   const ARTIFACT_TEXT_EXT = new Set([
     '.md', '.markdown', '.txt', '.log', '.json', '.yml', '.yaml', '.toml', '.ini',
-    '.cfg', '.conf', '.env', '.csv', '.tsv', '.js', '.mjs', '.cjs', '.ts', '.tsx',
+    '.cfg', '.conf', '.csv', '.tsv', '.js', '.mjs', '.cjs', '.ts', '.tsx',
     '.jsx', '.py', '.rb', '.go', '.rs', '.java', '.kt', '.c', '.h', '.cpp', '.hpp',
     '.cs', '.php', '.sh', '.bash', '.zsh', '.sql', '.html', '.htm', '.css', '.scss',
     '.less', '.vue', '.svelte', '.swift', '.lua', '.r', '.pl', '.xml', '.svg',
   ]);
+  const ARTIFACT_SENSITIVE_PATH_RE = /(?:^|\/)(?:\.ssh|\.gnupg|\.aws|\.kube|\.docker|\.secrets|\.env(?:\.[^/]*)?|\.npmrc|\.pypirc|\.netrc|\.git-credentials|\.credentials(?:\.[^/]*)?|id_rsa|id_ed25519|id_ecdsa|id_dsa|authorized_keys)(?:\/|$)|^\/etc\/(?:shadow|gshadow|sudoers)|\.pem$|\.key$|\.p12$|\.pfx$/i;
   const ARTIFACT_MIME = {
     '.md': 'text/markdown; charset=utf-8', '.markdown': 'text/markdown; charset=utf-8',
     '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8',
@@ -1163,14 +1164,13 @@ export function startAgent(opts) {
   function artifactRespond(ws, streamId, status, headers, body) {
     send(ws, { type: 'http:response', streamId, status, headers });
     if (body) send(ws, { type: 'http:data', streamId, data: b64(body) });
-    send(ws, { type: 'http:end', streamId });
+    send(ws, { type: 'http:end-response', streamId });
   }
 
   const artifactFormBodies = new Map();
 
   function serveArtifactFromForm(ws, sid, body) {
     let pth = '';
-    const ct = 'application/x-www-form-urlencoded';
     try { pth = new URLSearchParams(body.toString('utf8')).get('path') || ''; } catch {}
     serveArtifactResolved(ws, sid, pth);
   }
@@ -1200,15 +1200,22 @@ export function startAgent(opts) {
   }
 
   function serveArtifactFile(ws, sid, rawPath, fail) {
-    const ext = path.extname(rawPath).toLowerCase();
-    const dotfile = /(^|\/)(\.[a-z0-9_.-]+)$/i.test(path.basename(rawPath));
-    if (!ARTIFACT_TEXT_EXT.has(ext) && !dotfile) return fail(415, `unsupported artifact type: ${ext || '(none)'}`);
+    if (!rawPath || typeof rawPath !== 'string' || rawPath.includes('\0')) {
+      return fail(400, 'invalid path');
+    }
+    let resolvedPath;
+    try { resolvedPath = fs.realpathSync(rawPath); } catch { return fail(404, 'file not found'); }
+    if (ARTIFACT_SENSITIVE_PATH_RE.test(resolvedPath) || ARTIFACT_SENSITIVE_PATH_RE.test(rawPath)) {
+      return fail(403, 'access to sensitive credential path is forbidden');
+    }
+    const ext = path.extname(resolvedPath).toLowerCase();
+    if (!ARTIFACT_TEXT_EXT.has(ext)) return fail(415, `unsupported artifact type: ${ext || '(none)'}`);
     let st;
-    try { st = fs.statSync(rawPath); } catch { return fail(404, 'file not found'); }
+    try { st = fs.statSync(resolvedPath); } catch { return fail(404, 'file not found'); }
     if (!st.isFile()) return fail(400, 'not a regular file');
     if (st.size > ARTIFACT_MAX_BYTES) return fail(413, `artifact too large (${st.size} bytes > ${ARTIFACT_MAX_BYTES})`);
     let buf;
-    try { buf = fs.readFileSync(rawPath); } catch (e) { return fail(500, 'read failed: ' + e.message); }
+    try { buf = fs.readFileSync(resolvedPath); } catch (e) { return fail(500, 'read failed: ' + e.message); }
     const mime = ARTIFACT_MIME[ext] || 'text/plain; charset=utf-8';
     // [EO实测] 响应头只保留 content-type + content-length：
     // 携带 cache-control/content-disposition 时 EdgeOne 会静默吞掉该响应
@@ -1216,7 +1223,7 @@ export function startAgent(opts) {
       'content-type': mime,
       'content-length': String(buf.length),
     }, buf);
-    log.log?.(`[agent] artifact served: ${rawPath} (${buf.length}B)`);
+    log.log?.(`[agent] artifact served: ${resolvedPath} (${buf.length}B)`);
     return true;
   }
 
@@ -1670,8 +1677,10 @@ export function startAgent(opts) {
     if (!peer) return false;
     flushUsage(peer);
     if (peer.chunks) peer.chunks.clear();
+    if (peer.usage.timer) { clearInterval(peer.usage.timer); peer.usage.timer = null; }
+    if (peer.usage.heartbeat) { clearInterval(peer.usage.heartbeat); peer.usage.heartbeat = null; }
+    if (peer.authTimer) { clearTimeout(peer.authTimer); peer.authTimer = null; }
     try { peer.pc.close(); } catch {}
-    if (peer.usage.heartbeat) clearInterval(peer.usage.heartbeat);
     activeRtcPeers.delete(clientId);
     return true;
   }
